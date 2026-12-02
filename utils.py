@@ -17,6 +17,82 @@ except ModuleNotFoundError:
     HandDetector = None
 
 
+# -------------------------------------------------------------
+# INFERENCE DEVICE SELECTION
+# -------------------------------------------------------------
+DEVICE_CPU = "CPU"
+DEVICE_GPU = "GPU"
+DEVICES = (DEVICE_CPU, DEVICE_GPU)
+
+# Per-tracker startup/inference errors, shown by the panels. A tracker either
+# runs with the requested device or stops; these never trigger a CPU retry.
+_inference_errors = {"pose": None, "hand": None}
+
+
+def validate_device(device):
+    """Return a supported device identifier or raise a clear error."""
+    if device not in DEVICES:
+        raise ValueError(
+            f"Unsupported inference device {device!r}; expected one of {', '.join(DEVICES)}."
+        )
+    return device
+
+
+def delegate_for(device):
+    """Map the add-on's CPU/GPU identifier to MediaPipe's delegate enum.
+
+    MediaPipe 1.0.1 names the members CPU and GPU, but their numeric values
+    differ from current upstream. Use the enum symbols, never raw integers.
+    """
+    validate_device(device)
+    from mediapipe.tasks import python as mp_python
+
+    return mp_python.BaseOptions.Delegate[device]
+
+
+def set_inference_error(kind, message):
+    _inference_errors[kind] = message
+
+
+def clear_inference_error(kind):
+    _inference_errors[kind] = None
+
+
+def inference_error(kind):
+    return _inference_errors.get(kind)
+
+
+def active_device(kind):
+    """The device of the currently running tracker, or None."""
+    tracker = gvar.pose_tracker if kind == "pose" else gvar.hand_tracker
+    if tracker is not None and getattr(tracker, "running", False):
+        return getattr(tracker, "device", None)
+    return None
+
+
+def tracking_active():
+    """True while either tracker is running, so the shared selector can lock."""
+    return any(
+        tracker is not None and getattr(tracker, "running", False)
+        for tracker in (gvar.pose_tracker, gvar.hand_tracker)
+    )
+
+
+def unregister_timer(callback):
+    """Remove a tracker timer if it is still registered.
+
+    A stop may be requested from the operator or from the timer callback
+    itself; both paths must leave no timer behind.
+    """
+    if callback is None:
+        return
+    try:
+        if bpy.app.timers.is_registered(callback):
+            bpy.app.timers.unregister(callback)
+    except (RuntimeError, ValueError):
+        pass
+
+
 
 # -------------------------------------------------------------
 # SOME USEFUL MATH UTILITIES
@@ -265,16 +341,20 @@ class VideoPlaneManager:
 # POSE TRACKING UTILITY
 # -------------------------------------------------------------
 class PoseTracking:
-    def __init__(self, mode):
+    def __init__(self, mode, device=DEVICE_CPU):
         self.detector = None
         self.mode = mode
+        self.device = validate_device(device)
         self.running = False
+        self._timer_callback = None
+        clear_inference_error("pose")
         """
             It uses cvzone.PoseModule (uses mediapipe) to do pose tracking.
         """
         if cv2 is None:
-            print("OpenCV (cv2) is not installed! Install via the Addon Preferences first.")
-            return
+            raise RuntimeError(
+                "OpenCV (cv2) is not installed; start Blender from the project environment."
+            )
 
         # Determine video path or realtime mode
         if self.mode == "front_pose":
@@ -288,42 +368,99 @@ class PoseTracking:
         if self.mode == "rt_pose":
             self.cap = cv2.VideoCapture(0)
             if not self.cap.isOpened():
-                print("Failed to open camera.")
-                return
+                self.cap.release()
+                raise RuntimeError("Failed to open camera.")
 
             gvar.fps = self.cap.get(cv2.CAP_PROP_FPS)
             if not gvar.fps or gvar.fps <= 0:
                 gvar.fps = 30
             gvar.delay = 1.0 / gvar.fps
 
-            # Create video plane for live feed
-            width  = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            VideoPlaneManager.create_plane(bpy.context, width=width, height=height)
+            try:
+                # Build the detector before creating the plane or starting
+                # playback, so a GPU failure cannot leave those running.
+                self._create_detector()
 
-            # Start playback
-            if not bpy.context.screen.is_animation_playing:
-                bpy.ops.screen.animation_play()
+                # Create video plane for live feed
+                width  = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                VideoPlaneManager.create_plane(bpy.context, width=width, height=height)
 
-            self.running = True
-            bpy.app.timers.register(self.update_frame, first_interval=0.0)
-            print("Realtime pose tracking started.")
+                # Start playback
+                if not bpy.context.screen.is_animation_playing:
+                    bpy.ops.screen.animation_play()
+
+                self.running = True
+                self._timer_callback = self.update_frame
+                bpy.app.timers.register(self._timer_callback, first_interval=0.0)
+                print("Realtime pose tracking started.")
+            except Exception as exc:
+                set_inference_error(
+                    "pose",
+                    f"Pose {self.device} inference failed: {exc} No CPU fallback was used.",
+                )
+                self.stop()
+                raise
             return
 
         # --- Handle video-based tracking ---
         if self.path:
             self.cap = cv2.VideoCapture(self.path)
+            if not self.cap.isOpened():
+                self.cap.release()
+                raise RuntimeError(f"Failed to open video: {self.path}")
             gvar.fps = self.cap.get(cv2.CAP_PROP_FPS)
             if not gvar.fps or gvar.fps <= 0:
                 gvar.fps = 30
             gvar.delay = 1.0 / gvar.fps
 
-            # Create OpenCV preview window
-            PreviewWindow.open("Pose Tracking")
+            try:
+                # Eager creation surfaces a missing model or unavailable GPU
+                # before the timer starts.
+                self._create_detector()
 
-            self.running = True
-            bpy.app.timers.register(self.update_frame, first_interval=0.0)
-            print("Pose tracking started.")
+                # Create OpenCV preview window
+                PreviewWindow.open("Pose Tracking")
+
+                self.running = True
+                self._timer_callback = self.update_frame
+                bpy.app.timers.register(self._timer_callback, first_interval=0.0)
+                print("Pose tracking started.")
+            except Exception as exc:
+                set_inference_error(
+                    "pose",
+                    f"Pose {self.device} inference failed: {exc} No CPU fallback was used.",
+                )
+                self.stop()
+                raise
+            return
+
+        raise RuntimeError(f"No video selected for {self.mode}.")
+
+    def _create_detector(self):
+        if self.detector is not None:
+            return
+        if PoseDetector is None:
+            raise RuntimeError(
+                "cvzone.PoseModule is not installed; start Blender from the project environment."
+            )
+        # Synchronous inference: findPosition below reads the landmarks of the
+        # frame just passed to findPose. cvzone's background thread returns the
+        # previous frame's results instead, which shifts every captured frame by
+        # one and yields nothing for the first.
+        self.detector = PoseDetector(
+            useThread=False,
+            delegate=delegate_for(self.device),
+        )
+        print(f"Pose tracking using {self.device} inference.")
+
+    def _close_detector(self):
+        detector = self.detector
+        self.detector = None
+        if detector is not None:
+            # The pinned CVZone patch guarantees close(); do not guess at
+            # legacy wrappers here. stop() catches close errors separately.
+            detector.close()
 
     def detect_pose(self, img):
         """
@@ -335,11 +472,7 @@ class PoseTracking:
             return img
         
         if self.detector is None:
-            # Synchronous inference: findPosition below reads the landmarks of
-            # the frame just passed to findPose. cvzone's background thread
-            # returns the previous frame's results instead, which shifts every
-            # captured frame by one and yields nothing for the first.
-            self.detector = PoseDetector(useThread=False)
+            self._create_detector()
 
         img = self.detector.findPose(img)
         height, width = img.shape[:2]
@@ -412,7 +545,14 @@ class PoseTracking:
             self.stop()
             return None
 
-        img = self.detect_pose(img)
+        try:
+            img = self.detect_pose(img)
+        except Exception as exc:
+            message = f"Pose {self.device} inference failed: {exc} No CPU fallback was used."
+            set_inference_error("pose", message)
+            print(message)
+            self.stop()
+            return None
 
         # --- Realtime: show on video plane ---
         if self.mode == "rt_pose":
@@ -424,10 +564,13 @@ class PoseTracking:
         return gvar.delay
 
     def stop(self):
-        """Stops pose tracking."""
+        """Stops pose tracking and releases its capture and native detector."""
         if self.running:
             print("Pose tracking stopped.")
         self.running = False
+
+        unregister_timer(self._timer_callback)
+        self._timer_callback = None
 
         if hasattr(self, 'cap') and self.cap.isOpened():
             self.cap.release()
@@ -437,8 +580,14 @@ class PoseTracking:
         else:
             PreviewWindow.close("Pose Tracking")
 
+        try:
+            self._close_detector()
+        except Exception as exc:
+            print(f"Failed to close pose detector: {exc}")
+
         # Stop animation playback if running
-        if bpy.context.screen.is_animation_playing:
+        screen = getattr(bpy.context, "screen", None)
+        if screen is not None and screen.is_animation_playing:
             bpy.ops.screen.animation_play()
 
         return None
@@ -449,11 +598,15 @@ class PoseTracking:
 # HAND TRACKING UTILITY
 # -------------------------------------------------------------
 class HandTracking:
-    def __init__(self, num_hands, mode):
+    def __init__(self, num_hands, mode, device=DEVICE_CPU):
         self.detector = None
         self.num_hands = num_hands
         self.mode = mode
+        self.device = validate_device(device)
         self.running = False
+        self._timer_callback = None
+        self.realtime_callback = None
+        clear_inference_error("hand")
         """
             It uses cvzone.HandTrackingModule (uses mediapipe) to do hand tracking.
             :param num_hands: Numbers of hands to track (1 or 2).
@@ -461,24 +614,36 @@ class HandTracking:
         """
 
         if cv2 is None:
-            print("OpenCV (cv2) is not installed! Install via the Addon Preferences first.")
-            return
+            raise RuntimeError(
+                "OpenCV (cv2) is not installed; start Blender from the project environment."
+            )
 
         # ---- Realtime Hand Tracking Mode ----
         if self.mode == "rt_hand":
             self.cap = cv2.VideoCapture(bpy.context.scene.cam_index)
             if not self.cap.isOpened():
-                print("Camera failed to open.")
-                return
+                self.cap.release()
+                raise RuntimeError("Camera failed to open.")
             gvar.fps = self.cap.get(cv2.CAP_PROP_FPS)
             if not gvar.fps or gvar.fps <= 0:
                 gvar.fps = 30
             gvar.delay = 1.0 / gvar.fps
-            self.running = True
-            # Create video plane for live feed
-            width  = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            VideoPlaneManager.create_plane(bpy.context, width=width, height=height)
+            try:
+                # Build the detector before creating the display plane.
+                self._create_detector()
+                self.running = True
+                # Create video plane for live feed
+                width  = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                VideoPlaneManager.create_plane(bpy.context, width=width, height=height)
+            except Exception as exc:
+                set_inference_error(
+                    "hand",
+                    f"Hand {self.device} inference failed: {exc} No CPU fallback was used.",
+                )
+                self.stop()
+                raise
+            return
 
         # ---- Offline Video Modes (front_hand / side_hand) ----
         if self.mode == "front_hand":
@@ -490,13 +655,53 @@ class HandTracking:
 
         if self.path:
             self.cap = cv2.VideoCapture(self.path)
+            if not self.cap.isOpened():
+                self.cap.release()
+                raise RuntimeError(f"Failed to open video: {self.path}")
             gvar.fps = self.cap.get(cv2.CAP_PROP_FPS)
             if not gvar.fps or gvar.fps <= 0:
                 gvar.fps = 30
             gvar.delay = 1.0 / gvar.fps
-            PreviewWindow.open("Hand Tracking")
-            self.running = True
-            bpy.app.timers.register(self.update_frame, first_interval=0.0)
+            try:
+                # Eager creation surfaces a missing model or unavailable GPU
+                # before the timer starts.
+                self._create_detector()
+                PreviewWindow.open("Hand Tracking")
+                self.running = True
+                self._timer_callback = self.update_frame
+                bpy.app.timers.register(self._timer_callback, first_interval=0.0)
+            except Exception as exc:
+                set_inference_error(
+                    "hand",
+                    f"Hand {self.device} inference failed: {exc} No CPU fallback was used.",
+                )
+                self.stop()
+                raise
+            return
+
+        raise RuntimeError(f"No video selected for {self.mode}.")
+
+    def _create_detector(self):
+        if self.detector is not None:
+            return
+        if HandDetector is None:
+            raise RuntimeError(
+                "cvzone.HandTrackingModule is not installed; start Blender from the project environment."
+            )
+        self.detector = HandDetector(
+            maxHands=self.num_hands,
+            detectionCon=0.8,
+            delegate=delegate_for(self.device),
+        )
+        print(f"Hand tracking using {self.device} inference.")
+
+    def _close_detector(self):
+        detector = self.detector
+        self.detector = None
+        if detector is not None:
+            # The pinned CVZone patch guarantees close(); do not guess at
+            # legacy wrappers here. stop() catches close errors separately.
+            detector.close()
 
     def detect_hand(self, img):
         """
@@ -509,7 +714,7 @@ class HandTracking:
             return img
         
         if self.detector is None:
-            self.detector = HandDetector(maxHands=self.num_hands, detectionCon=0.8)
+            self._create_detector()
 
         height, width = img.shape[:2]
         hands, img = self.detector.findHands(img)
@@ -572,20 +777,37 @@ class HandTracking:
             self.stop()
             return None
 
-        img = self.detect_hand(img)
+        try:
+            img = self.detect_hand(img)
+        except Exception as exc:
+            message = f"Hand {self.device} inference failed: {exc} No CPU fallback was used."
+            set_inference_error("hand", message)
+            print(message)
+            self.stop()
+            return None
 
         PreviewWindow.show("Hand Tracking", img)
         return gvar.delay
 
     def stop(self):
-        """Stops hand tracking."""
+        """Stops hand tracking and releases its capture and native detector."""
         if self.running:
             print("Hand tracking stopped.")
         self.running = False
+        unregister_timer(self._timer_callback)
+        self._timer_callback = None
+        unregister_timer(self.realtime_callback)
+        self.realtime_callback = None
         if hasattr(self, 'cap') and self.cap.isOpened():
             self.cap.release()
-        if self.mode != "rt_hand":
+        if self.mode == "rt_hand":
+            VideoPlaneManager.remove_plane()
+        else:
             PreviewWindow.close("Hand Tracking")
+        try:
+            self._close_detector()
+        except Exception as exc:
+            print(f"Failed to close hand detector: {exc}")
         return None
 
 

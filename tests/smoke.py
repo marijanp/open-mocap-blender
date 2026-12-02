@@ -125,6 +125,15 @@ utils = importlib.import_module(f"{MODULE}.utils")
 CombineMotionData = operators.CombineMotionData
 
 check("scene properties registered", hasattr(bpy.context.scene, "bake_frame_start"))
+check(
+    "inference device property registered",
+    hasattr(bpy.context.scene, "openmocap_inference_device"),
+)
+check(
+    "inference device defaults to CPU",
+    bpy.context.scene.openmocap_inference_device == "CPU",
+    bpy.context.scene.openmocap_inference_device,
+)
 
 section("dependency status reporting")
 from bl_ext.user_default.open_mocap import dependencies as depmod  # noqa: E402
@@ -193,6 +202,7 @@ class SameFrameDetector:
     def __init__(self):
         self.pending = None
         self.detected = []
+        self.closed = False
 
     def findPose(self, img):
         self.detected.append(len(self.detected))
@@ -203,6 +213,9 @@ class SameFrameDetector:
         current, self.pending = self.pending, None
         landmarks = [[float(current)] * 3 for _ in range(33)]
         return landmarks, {"bbox": (0, 0, 1, 1), "center": (0, 0)}
+
+    def close(self):
+        self.closed = True
 
 
 # Install the stub as the constructor would install the real detector, so the
@@ -223,6 +236,7 @@ try:
     tracker = utils.PoseTracking.__new__(utils.PoseTracking)
     tracker.detector = None
     tracker.mode = "front_pose"
+    tracker.device = "CPU"
     tracker.running = False
     gvar.positionList = []
     gvar.zlist = []
@@ -233,8 +247,11 @@ finally:
     utils.PoseDetector = real_pose_detector
 
 check(
-    "add-on asks for synchronous inference",
-    recorded_kwargs == {"useThread": False},
+    "add-on asks for synchronous CPU inference",
+    recorded_kwargs == {
+        "useThread": False,
+        "delegate": utils.delegate_for("CPU"),
+    },
     str(recorded_kwargs),
 )
 check("one sample captured per submitted frame", len(gvar.positionList) == 3, str(len(gvar.positionList)))
@@ -353,6 +370,619 @@ check(
     len(gvar.R_hand_positionList) == 1 and len(gvar.L_hand_positionList) == 1,
     f"right={len(gvar.R_hand_positionList)} left={len(gvar.L_hand_positionList)}",
 )
+
+section("inference device selection and cleanup")
+# Invalid identifiers must fail before a capture or detector is created.
+for device in ("TPU", "", None):
+    try:
+        utils.validate_device(device)
+        check(f"invalid device {device!r} rejected", False)
+    except ValueError:
+        check(f"invalid device {device!r} rejected", True)
+
+for constructor in (
+    lambda: utils.PoseTracking("front_pose", device="TPU"),
+    lambda: utils.HandTracking(2, "front_hand", device="TPU"),
+):
+    try:
+        constructor()
+        check("constructor rejects invalid device", False)
+    except ValueError:
+        check("constructor rejects invalid device", True)
+
+
+class FakeCapture:
+    def __init__(self, *args, **kwargs):
+        self.released = False
+
+    def isOpened(self):
+        return True
+
+    def get(self, prop):
+        return 25.0 if prop == utils.cv2.CAP_PROP_FPS else 1.0
+
+    def read(self):
+        return False, None
+
+    def release(self):
+        self.released = True
+
+
+eager_calls = []
+
+
+class EagerPoseDetector:
+    def __init__(self, *args, **kwargs):
+        eager_calls.append(kwargs)
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+real_pose_detector = utils.PoseDetector
+real_capture = utils.cv2.VideoCapture
+captures = []
+
+
+def fake_capture(*args, **kwargs):
+    capture = FakeCapture()
+    captures.append(capture)
+    return capture
+
+
+utils.PoseDetector = EagerPoseDetector
+utils.cv2.VideoCapture = fake_capture
+gvar.front_video_path = "/tmp/openmocap-smoke-video.mp4"
+tracker = None
+eager_detector = None
+pose_timer = None
+try:
+    tracker = utils.PoseTracking("front_pose", device="GPU")
+    gvar.pose_tracker = tracker
+    eager_detector = tracker.detector
+    pose_timer = tracker._timer_callback
+    check("pose detector is constructed eagerly", eager_detector is not None)
+    check(
+        "GPU delegate reaches the pose detector",
+        eager_calls
+        and eager_calls[0].get("delegate") == utils.delegate_for("GPU"),
+        str(eager_calls),
+    )
+    check(
+        "pose tracking keeps synchronous inference",
+        eager_calls and eager_calls[0].get("useThread") is False,
+        str(eager_calls),
+    )
+    check(
+        "pose timer is registered",
+        tracker._timer_callback is not None
+        and bpy.app.timers.is_registered(tracker._timer_callback),
+    )
+    check("pose capture is running", tracker.running)
+    check("active pose device is reported", utils.active_device("pose") == "GPU")
+    check("active tracking locks the selector", utils.tracking_active())
+finally:
+    if tracker is not None:
+        tracker.stop()
+    check(
+        "pose stop closes the detector",
+        eager_detector is not None and eager_detector.closed,
+    )
+    check("pose stop releases the capture", captures and captures[-1].released)
+    check(
+        "pose stop unregisters the timer",
+        pose_timer is not None and not bpy.app.timers.is_registered(pose_timer),
+    )
+    check("pose stop clears the active device", utils.active_device("pose") is None)
+    check("pose stop unlocks the selector", not utils.tracking_active())
+    gvar.pose_tracker = None
+    utils.PoseDetector = real_pose_detector
+    utils.cv2.VideoCapture = real_capture
+    gvar.front_video_path = ""
+
+failed_delegate_calls = []
+
+
+class FailingPoseDetector:
+    def __init__(self, *args, **kwargs):
+        failed_delegate_calls.append(kwargs.get("delegate"))
+        raise RuntimeError("forced GPU failure")
+
+
+utils.PoseDetector = FailingPoseDetector
+utils.cv2.VideoCapture = fake_capture
+gvar.front_video_path = "/tmp/openmocap-smoke-video.mp4"
+captures = []
+try:
+    try:
+        utils.PoseTracking("front_pose", device="GPU")
+        check("GPU startup failure raises", False)
+    except RuntimeError as exc:
+        check("GPU startup failure raises", "forced GPU failure" in str(exc), str(exc))
+    check("GPU failure releases the capture", captures[-1].released)
+    check(
+        "GPU failure records an actionable error",
+        "No CPU fallback" in (utils.inference_error("pose") or ""),
+        utils.inference_error("pose"),
+    )
+    check(
+        "GPU failure never retries on CPU",
+        failed_delegate_calls == [utils.delegate_for("GPU")],
+        str(failed_delegate_calls),
+    )
+finally:
+    utils.PoseDetector = real_pose_detector
+    utils.cv2.VideoCapture = real_capture
+    gvar.front_video_path = ""
+
+# The operator path must surface the same failure and leave no tracker behind.
+bpy.context.scene.openmocap_inference_device = "GPU"
+utils.PoseDetector = FailingPoseDetector
+utils.cv2.VideoCapture = fake_capture
+gvar.front_video_path = "/tmp/openmocap-smoke-video.mp4"
+gvar.pose_tracker = None
+captures = []
+failed_delegate_calls = []
+try:
+    try:
+        bpy.ops.object.start_tracking(track="front_pose")
+        check("operator reports GPU startup failure", False)
+    except RuntimeError:
+        check("operator reports GPU startup failure", True)
+    check("operator leaves no pose tracker", gvar.pose_tracker is None)
+    check(
+        "operator keeps the actionable error",
+        "No CPU fallback" in (utils.inference_error("pose") or ""),
+        utils.inference_error("pose"),
+    )
+    check(
+        "operator does not fall back to CPU",
+        failed_delegate_calls == [utils.delegate_for("GPU")],
+        str(failed_delegate_calls),
+    )
+finally:
+    utils.PoseDetector = real_pose_detector
+    utils.cv2.VideoCapture = real_capture
+    gvar.front_video_path = ""
+    bpy.context.scene.openmocap_inference_device = "CPU"
+    utils.clear_inference_error("pose")
+
+hand_eager_calls = []
+
+
+class EagerHandDetector:
+    def __init__(self, *args, **kwargs):
+        hand_eager_calls.append(kwargs)
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+real_hand_detector = utils.HandDetector
+utils.HandDetector = EagerHandDetector
+utils.cv2.VideoCapture = fake_capture
+gvar.hand_front_video_path = "/tmp/openmocap-smoke-video.mp4"
+captures = []
+hand_tracker = None
+hand_detector = None
+hand_timer = None
+try:
+    hand_tracker = utils.HandTracking(2, "front_hand", device="GPU")
+    gvar.hand_tracker = hand_tracker
+    hand_detector = hand_tracker.detector
+    hand_timer = hand_tracker._timer_callback
+    check("hand detector is constructed eagerly", hand_detector is not None)
+    check(
+        "GPU delegate reaches the hand detector",
+        hand_eager_calls
+        and hand_eager_calls[0].get("delegate") == utils.delegate_for("GPU"),
+        str(hand_eager_calls),
+    )
+    check(
+        "hand timer is registered",
+        hand_tracker._timer_callback is not None
+        and bpy.app.timers.is_registered(hand_tracker._timer_callback),
+    )
+    check("hand capture is running", hand_tracker.running)
+    check("active hand device is reported", utils.active_device("hand") == "GPU")
+finally:
+    if hand_tracker is not None:
+        hand_tracker.stop()
+    check(
+        "hand stop closes the detector",
+        hand_detector is not None and hand_detector.closed,
+    )
+    check("hand stop releases the capture", captures and captures[-1].released)
+    check(
+        "hand stop unregisters the timer",
+        hand_timer is not None and not bpy.app.timers.is_registered(hand_timer),
+    )
+    check("hand stop clears the active device", utils.active_device("hand") is None)
+    gvar.hand_tracker = None
+    utils.HandDetector = real_hand_detector
+    utils.cv2.VideoCapture = real_capture
+    gvar.hand_front_video_path = ""
+
+section("realtime hand animation branch")
+# Exercise the actual AnimateHand realtime branch, not just HandTracking.
+class FakeRealtimeCapture:
+    def read(self):
+        return True, np.zeros((480, 640, 3), np.uint8)
+
+
+class FakeRealtimeHandTracker:
+    def __init__(self, num_hands, mode, device):
+        self.num_hands = num_hands
+        self.mode = mode
+        self.device = device
+        self.running = True
+        self.realtime_callback = None
+        self.cap = FakeRealtimeCapture()
+
+    def stop(self):
+        self.running = False
+        utils.unregister_timer(self.realtime_callback)
+        self.realtime_callback = None
+
+
+class FailingRealtimeHandTracker:
+    def __init__(self, num_hands, mode, device):
+        raise RuntimeError("forced realtime hand GPU failure")
+
+
+real_hand_tracker = utils.HandTracking
+real_hand_exists = operators.AnimateHand.hand_exists
+real_create_hand = operators.AnimateHand.create_hand
+real_animation_play = bpy.ops.screen.animation_play
+utils.HandTracking = FakeRealtimeHandTracker
+operators.AnimateHand.hand_exists = lambda self, prefix: True
+operators.AnimateHand.create_hand = lambda self, context, prefix: None
+bpy.ops.screen.animation_play = lambda *args, **kwargs: {'FINISHED'}
+bpy.context.scene.openmocap_inference_device = "GPU"
+gvar.hand_tracker = None
+realtime_callback = None
+try:
+    result = bpy.ops.object.animatehand(mode="realtime")
+    check("realtime hand branch finished", "FINISHED" in result, str(result))
+    check(
+        "realtime hand honors the selected GPU",
+        gvar.hand_tracker is not None and gvar.hand_tracker.device == "GPU",
+        str(gvar.hand_tracker),
+    )
+    realtime_callback = gvar.hand_tracker.realtime_callback
+    check(
+        "realtime hand registers its display timer",
+        realtime_callback is not None
+        and bpy.app.timers.is_registered(realtime_callback),
+    )
+    check(
+        "realtime hand reports the active GPU",
+        utils.active_device("hand") == "GPU",
+    )
+
+    # Exercise the display timer's guarded inference path.
+    gvar.hand_tracker.detect_hand = lambda img: (_ for _ in ()).throw(
+        RuntimeError("realtime hand inference failure")
+    )
+    realtime_callback()
+    check(
+        "realtime hand mid-run failure is actionable",
+        "realtime hand inference failure" in (utils.inference_error("hand") or "")
+        and "No CPU fallback" in (utils.inference_error("hand") or ""),
+        utils.inference_error("hand"),
+    )
+    check("realtime hand mid-run failure stops tracking", not gvar.hand_tracker.running)
+    check(
+        "realtime hand mid-run failure unregisters the display timer",
+        not bpy.app.timers.is_registered(realtime_callback),
+    )
+
+    bpy.ops.object.stop_tracking()
+    check("realtime hand stop clears the tracker", gvar.hand_tracker is None)
+    check(
+        "realtime hand stop unregisters the display timer",
+        realtime_callback is not None
+        and not bpy.app.timers.is_registered(realtime_callback),
+    )
+finally:
+    if realtime_callback is not None and bpy.app.timers.is_registered(realtime_callback):
+        bpy.app.timers.unregister(realtime_callback)
+    if gvar.hand_tracker is not None:
+        gvar.hand_tracker.stop()
+    gvar.hand_tracker = None
+    utils.HandTracking = real_hand_tracker
+    operators.AnimateHand.hand_exists = real_hand_exists
+    operators.AnimateHand.create_hand = real_create_hand
+    bpy.ops.screen.animation_play = real_animation_play
+    bpy.context.scene.openmocap_inference_device = "CPU"
+    utils.clear_inference_error("hand")
+
+# The realtime UI path must cancel cleanly when tracker startup fails.
+utils.HandTracking = FailingRealtimeHandTracker
+bpy.context.scene.openmocap_inference_device = "GPU"
+gvar.hand_tracker = None
+try:
+    try:
+        bpy.ops.object.animatehand(mode="realtime")
+        check("realtime hand startup reports failure", False)
+    except RuntimeError:
+        check("realtime hand startup reports failure", True)
+    check("realtime hand failure leaves no tracker", gvar.hand_tracker is None)
+    check(
+        "realtime hand failure keeps actionable error",
+        "No CPU fallback" in (utils.inference_error("hand") or ""),
+        utils.inference_error("hand"),
+    )
+finally:
+    utils.HandTracking = real_hand_tracker
+    bpy.context.scene.openmocap_inference_device = "CPU"
+    utils.clear_inference_error("hand")
+
+section("mid-run inference and close failures")
+class ReadableFakeCapture(FakeCapture):
+    def read(self):
+        return True, np.zeros((480, 640, 3), np.uint8)
+
+
+class FaultyPoseDetector:
+    def __init__(self, *args, **kwargs):
+        self.closed = False
+
+    def findPose(self, img):
+        raise RuntimeError("primary pose inference failure")
+
+    def findPosition(self, img):
+        raise AssertionError("findPosition must not run after findPose failure")
+
+    def close(self):
+        self.closed = True
+        raise RuntimeError("pose close failure")
+
+
+class FaultyHandDetector:
+    def __init__(self, *args, **kwargs):
+        self.closed = False
+
+    def findHands(self, img):
+        raise RuntimeError("primary hand inference failure")
+
+    def close(self):
+        self.closed = True
+        raise RuntimeError("hand close failure")
+
+
+def readable_capture(*args, **kwargs):
+    capture = ReadableFakeCapture()
+    captures.append(capture)
+    return capture
+
+
+utils.PoseDetector = FaultyPoseDetector
+utils.cv2.VideoCapture = readable_capture
+gvar.front_video_path = "/tmp/openmocap-smoke-video.mp4"
+gvar.pose_tracker = None
+captures = []
+pose_tracker = None
+pose_timer = None
+try:
+    pose_tracker = utils.PoseTracking("front_pose", device="GPU")
+    pose_timer = pose_tracker._timer_callback
+    pose_capture = captures[-1]
+    faulty_pose = pose_tracker.detector
+    pose_tracker.update_frame()
+    check(
+        "pose inference failure is preserved over close failure",
+        "primary pose inference failure" in (utils.inference_error("pose") or ""),
+        utils.inference_error("pose"),
+    )
+    check(
+        "pose close failure is not shown as the inference error",
+        "pose close failure" not in (utils.inference_error("pose") or ""),
+        utils.inference_error("pose"),
+    )
+    check("pose mid-run failure stops tracking", not pose_tracker.running)
+    check("pose close was attempted", faulty_pose.closed)
+    check("pose mid-run failure releases capture", pose_capture.released)
+    check(
+        "pose mid-run failure unregisters the timer",
+        pose_timer is not None and not bpy.app.timers.is_registered(pose_timer),
+    )
+finally:
+    if pose_tracker is not None and pose_tracker.running:
+        pose_tracker.stop()
+    gvar.pose_tracker = None
+    utils.PoseDetector = real_pose_detector
+    utils.cv2.VideoCapture = real_capture
+    gvar.front_video_path = ""
+
+utils.HandDetector = FaultyHandDetector
+utils.cv2.VideoCapture = readable_capture
+gvar.hand_front_video_path = "/tmp/openmocap-smoke-video.mp4"
+gvar.hand_tracker = None
+captures = []
+hand_tracker = None
+hand_timer = None
+try:
+    hand_tracker = utils.HandTracking(2, "front_hand", device="GPU")
+    hand_timer = hand_tracker._timer_callback
+    hand_capture = captures[-1]
+    faulty_hand = hand_tracker.detector
+    hand_tracker.update_frame()
+    check(
+        "hand inference failure is preserved over close failure",
+        "primary hand inference failure" in (utils.inference_error("hand") or ""),
+        utils.inference_error("hand"),
+    )
+    check(
+        "hand close failure is not shown as the inference error",
+        "hand close failure" not in (utils.inference_error("hand") or ""),
+        utils.inference_error("hand"),
+    )
+    check("hand mid-run failure stops tracking", not hand_tracker.running)
+    check("hand close was attempted", faulty_hand.closed)
+    check("hand mid-run failure releases capture", hand_capture.released)
+    check(
+        "hand mid-run failure unregisters the timer",
+        hand_timer is not None and not bpy.app.timers.is_registered(hand_timer),
+    )
+finally:
+    if hand_tracker is not None and hand_tracker.running:
+        hand_tracker.stop()
+    gvar.hand_tracker = None
+    utils.HandDetector = real_hand_detector
+    utils.cv2.VideoCapture = real_capture
+    gvar.hand_front_video_path = ""
+    utils.clear_inference_error("hand")
+
+section("unopenable input cancels cleanly")
+class ClosedCapture:
+    def __init__(self, *args, **kwargs):
+        self.released = False
+
+    def isOpened(self):
+        return False
+
+    def release(self):
+        self.released = True
+
+
+real_capture = utils.cv2.VideoCapture
+utils.cv2.VideoCapture = lambda *args, **kwargs: ClosedCapture()
+bpy.context.scene.openmocap_inference_device = "GPU"
+gvar.pose_tracker = None
+gvar.front_video_path = "/tmp/openmocap-smoke-video.mp4"
+try:
+    try:
+        bpy.ops.object.start_tracking(track="front_pose")
+        check("unopenable pose video cancels", False)
+    except RuntimeError:
+        check("unopenable pose video cancels", True)
+    check("unopenable pose video leaves no tracker", gvar.pose_tracker is None)
+    check(
+        "unopenable pose video reports input failure",
+        "Failed to open video" in (utils.inference_error("pose") or ""),
+        utils.inference_error("pose"),
+    )
+finally:
+    utils.cv2.VideoCapture = real_capture
+    gvar.front_video_path = ""
+    utils.clear_inference_error("pose")
+
+# Missing selection must fail at the same startup boundary.
+gvar.front_video_path = ""
+try:
+    utils.PoseTracking("front_pose", device="GPU")
+    check("missing pose video raises", False)
+except RuntimeError as exc:
+    check("missing pose video raises", "No video selected" in str(exc), str(exc))
+
+gvar.hand_front_video_path = ""
+try:
+    utils.HandTracking(2, "front_hand", device="GPU")
+    check("missing hand video raises", False)
+except RuntimeError as exc:
+    check("missing hand video raises", "No video selected" in str(exc), str(exc))
+
+utils.cv2.VideoCapture = lambda *args, **kwargs: ClosedCapture()
+gvar.hand_tracker = None
+try:
+    try:
+        bpy.ops.object.start_tracking(track="rt_hand")
+        check("unopenable camera cancels", False)
+    except RuntimeError:
+        check("unopenable camera cancels", True)
+    check("unopenable camera leaves no tracker", gvar.hand_tracker is None)
+    check(
+        "unopenable camera reports input failure",
+        "Camera failed to open" in (utils.inference_error("hand") or ""),
+        utils.inference_error("hand"),
+    )
+finally:
+    utils.cv2.VideoCapture = real_capture
+    bpy.context.scene.openmocap_inference_device = "CPU"
+    utils.clear_inference_error("hand")
+
+section("packaged CVZone delegate forwarding")
+# Exercise the actual patched CVZone classes. Only the native task creation is
+# replaced; the model path, BaseOptions construction and close() path are real.
+from cvzone import HandTrackingModule, PoseModule  # noqa: E402
+from mediapipe.tasks import python as mp_python  # noqa: E402
+from mediapipe.tasks.python import vision  # noqa: E402
+
+
+class FakeNativeTask:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+pose_calls = {}
+hand_calls = {}
+original_pose_create = vision.PoseLandmarker.create_from_options
+original_hand_create = vision.HandLandmarker.create_from_options
+
+
+def fake_pose_create(options):
+    pose_calls["delegate"] = options.base_options.delegate
+    return FakeNativeTask()
+
+
+def fake_hand_create(options):
+    hand_calls["delegate"] = options.base_options.delegate
+    return FakeNativeTask()
+
+
+vision.PoseLandmarker.create_from_options = fake_pose_create
+vision.HandLandmarker.create_from_options = fake_hand_create
+try:
+    for label, delegate in (
+        ("CPU", mp_python.BaseOptions.Delegate.CPU),
+        ("GPU", mp_python.BaseOptions.Delegate.GPU),
+    ):
+        detector = PoseModule.PoseDetector(delegate=delegate)
+        check(
+            f"packaged PoseDetector forwards the {label} delegate",
+            pose_calls["delegate"] == delegate,
+            str(pose_calls),
+        )
+        native = detector.detector
+        detector.close()
+        check(
+            f"packaged PoseDetector closes the {label} task",
+            native.closed and detector.detector is None,
+        )
+
+    detector = PoseModule.PoseDetector()
+    check(
+        "packaged PoseDetector preserves the CVZone default",
+        pose_calls["delegate"] is None,
+        str(pose_calls),
+    )
+    detector.close()
+
+    for label, delegate in (
+        ("CPU", mp_python.BaseOptions.Delegate.CPU),
+        ("GPU", mp_python.BaseOptions.Delegate.GPU),
+    ):
+        detector = HandTrackingModule.HandDetector(delegate=delegate)
+        check(
+            f"packaged HandDetector forwards the {label} delegate",
+            hand_calls["delegate"] == delegate,
+            str(hand_calls),
+        )
+        native = detector.detector
+        detector.close()
+        check(
+            f"packaged HandDetector closes the {label} task",
+            native.closed and detector.detector is None,
+        )
+finally:
+    vision.PoseLandmarker.create_from_options = original_pose_create
+    vision.HandLandmarker.create_from_options = original_hand_create
 
 section("model directory handling")
 # The packaged cvzone resolves models through CVZONE_MODEL_DIR at import time, so
@@ -501,9 +1131,10 @@ with tempfile.TemporaryDirectory() as tmp:
     gvar.front_video_path = video
 
     probe = utils.PoseTracking("front_pose")
+    detector_created = probe.detector is not None
+    video_timer = probe._timer_callback
     check("video opened for tracking", probe.running, video)
-    # The detector is built on first detection, so count frames at detect_pose
-    # rather than on a detector that may not exist yet.
+    # The detector is created eagerly, but samples are appended in detect_pose.
     submitted = {"count": 0}
     original_detect_pose = probe.detect_pose
 
@@ -531,7 +1162,11 @@ with tempfile.TemporaryDirectory() as tmp:
         submitted["count"] == 6,
         f"{submitted['count']} frames detected in {steps} steps",
     )
-    check("detector was constructed from the packaged models", probe.detector is not None)
+    check("detector was constructed from the packaged models", detector_created)
+    check(
+        "timer is removed at the natural end of the video",
+        video_timer is None or not bpy.app.timers.is_registered(video_timer),
+    )
     # The packaged OpenCV has no GUI backend; the preview window must degrade to a
     # no-op instead of raising, which is what lets the loop above finish.
     check("preview window degrades without a GUI backend", utils.PreviewWindow.available is False)

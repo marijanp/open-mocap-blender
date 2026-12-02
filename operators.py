@@ -13,6 +13,27 @@ from . import utils
 from mathutils import Vector
 from . import globalVariables as gvar
 
+def _start_tracker(operator, context, kind, label, factory):
+    """Build a tracker with the selected device, or report a clean failure."""
+    device = context.scene.openmocap_inference_device
+    utils.clear_inference_error(kind)
+    try:
+        return factory(device)
+    except Exception as exc:
+        utils.set_inference_error(
+            kind,
+            f"{label} startup failed with {device} inference: {exc} "
+            f"No CPU fallback was used.",
+        )
+        operator.report(
+            {'ERROR'},
+            f"Could not start {label} with {device} inference: {exc}. "
+            f"Select CPU in the capture panel or check the EGL/OpenGL driver. "
+            f"No CPU fallback was used.",
+        )
+        return None
+
+
 # -------------------------------------------------------------
 # MAIN OPERATORS
 # -------------------------------------------------------------
@@ -31,29 +52,42 @@ class StartTracking(bpy.types.Operator):
 
 
     def execute(self, context):
-        if self.track == "front_pose":
-            gvar.pose_tracker = utils.PoseTracking("front_pose")
+        if self.track in ("front_pose", "side_pose", "rt_pose"):
+            if gvar.pose_tracker is not None and getattr(gvar.pose_tracker, "running", False):
+                self.report({'ERROR'}, "Pose tracking is already running. Stop it first.")
+                return {'CANCELLED'}
 
-        elif self.track == "side_pose":
-            gvar.pose_tracker = utils.PoseTracking("side_pose")
+            mode = self.track
+            gvar.pose_tracker = _start_tracker(
+                self,
+                context,
+                "pose",
+                "pose tracking",
+                lambda device: utils.PoseTracking(mode, device=device),
+            )
+            if gvar.pose_tracker is None:
+                return {'CANCELLED'}
+            return {'FINISHED'}
 
-        elif self.track == "rt_pose":
-            #realtime tracking
-            gvar.pose_tracker = utils.PoseTracking("rt_pose")
+        if gvar.hand_tracker is not None and getattr(gvar.hand_tracker, "running", False):
+            self.report({'ERROR'}, "Hand tracking is already running. Stop it first.")
+            return {'CANCELLED'}
 
-        elif self.track == "front_hand":
-            num_hands = context.scene.num_hands
-            gvar.hand_tracker = utils.HandTracking(num_hands=num_hands, mode="front_hand")
-
-        elif self.track == "side_hand":
-            num_hands = context.scene.num_hands
-            gvar.hand_tracker = utils.HandTracking(num_hands=num_hands, mode="side_hand")
-
-        else:
-            #realtime tracking
-            num_hands = context.scene.num_hands
-            gvar.hand_tracker = utils.HandTracking(num_hands=num_hands, mode="rt_hand")
-
+        mode = self.track if self.track in ("front_hand", "side_hand", "rt_hand") else "rt_hand"
+        num_hands = context.scene.num_hands
+        gvar.hand_tracker = _start_tracker(
+            self,
+            context,
+            "hand",
+            "hand tracking",
+            lambda device: utils.HandTracking(
+                num_hands=num_hands,
+                mode=mode,
+                device=device,
+            ),
+        )
+        if gvar.hand_tracker is None:
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 
@@ -75,20 +109,25 @@ class StopTracking(bpy.types.Operator):
             utils.VideoPlaneManager.remove_plane()
 
         #stop playing animation    
-        if bpy.context.screen.is_animation_playing:
+        screen = getattr(bpy.context, "screen", None)
+        if screen is not None and screen.is_animation_playing:
             bpy.ops.screen.animation_play()
+
+        stopped = False
 
         #stop pose tracker if running
         if gvar.pose_tracker is not None:
             gvar.pose_tracker.stop()
             gvar.pose_tracker = None
+            stopped = True
 
         #stop hand tracker if running
-        elif gvar.hand_tracker is not None:
+        if gvar.hand_tracker is not None:
             gvar.hand_tracker.stop()
             gvar.hand_tracker = None
+            stopped = True
 
-        else:
+        if not stopped:
             self.report({'WARNING'}, "No tracking running")
 
         return {'FINISHED'}
@@ -321,19 +360,48 @@ class AnimateHand(bpy.types.Operator):
 
     def execute(self, context):
         if self.mode == "realtime":
+            if gvar.hand_tracker is not None and getattr(gvar.hand_tracker, "running", False):
+                self.report({'ERROR'}, "Hand tracking is already running. Stop it first.")
+                return {'CANCELLED'}
+
             num_hands = context.scene.num_hands
-            gvar.hand_tracker = utils.HandTracking(num_hands,"rt_hand")
+            tracker = _start_tracker(
+                self,
+                context,
+                "hand",
+                "hand tracking",
+                lambda device: utils.HandTracking(
+                    num_hands,
+                    "rt_hand",
+                    device=device,
+                ),
+            )
+            if tracker is None:
+                return {'CANCELLED'}
+            gvar.hand_tracker = tracker
 
-            # --- Create Right Hand ---
-            if not self.hand_exists("R"):
-                self.create_hand(context, "R")
+            try:
+                # --- Create Right Hand ---
+                if not self.hand_exists("R"):
+                    self.create_hand(context, "R")
 
-            # --- Create Left Hand ---
-            if not self.hand_exists("L"):
-                self.create_hand(bpy.context, "L")
+                # --- Create Left Hand ---
+                if not self.hand_exists("L"):
+                    self.create_hand(bpy.context, "L")
 
-            bpy.app.timers.register(self.animate_realtime, first_interval=0.0)
-            bpy.ops.screen.animation_play()
+                # The tracker owns the capture/inference timer and this display
+                # timer, so stop() removes both.
+                tracker.realtime_callback = self.animate_realtime
+                bpy.app.timers.register(tracker.realtime_callback, first_interval=0.0)
+                bpy.ops.screen.animation_play()
+            except Exception as exc:
+                tracker.stop()
+                gvar.hand_tracker = None
+                message = f"Hand realtime startup failed: {exc}"
+                utils.set_inference_error("hand", message)
+                self.report({'ERROR'}, message)
+                return {'CANCELLED'}
+            return {'FINISHED'}
 
         else:
             # --- Create Right Hand ---
@@ -387,29 +455,42 @@ class AnimateHand(bpy.types.Operator):
         if not gvar.hand_tracker or not gvar.hand_tracker.running:
             print("Stopping timer: tracker stopped.")
             return None
-        success, img = gvar.hand_tracker.cap.read()
-        if not success:
-            print("Stopping timer: failed to read frame.")
+
+        try:
+            success, img = gvar.hand_tracker.cap.read()
+            if not success:
+                print("Stopping timer: failed to read frame.")
+                gvar.hand_tracker.stop()
+                return None
+
+            img = gvar.hand_tracker.detect_hand(img)
+
+            # --- Animate Right Hand ---
+            if gvar.R_hand_object_list and len(gvar.rt_hand_lmlist_R) > 0:
+                for i, point in enumerate(gvar.rt_hand_lmlist_R):
+                    loc = utils.MathUtility.cv2blender_coordinates(point)
+                    obj = gvar.R_hand_object_list[i]
+                    obj.location = Vector(loc) - gvar.R_hand_root.location
+
+            # --- Animate Left Hand ---
+            if gvar.L_hand_object_list and len(gvar.rt_hand_lmlist_L) > 0:
+                for i, point in enumerate(gvar.rt_hand_lmlist_L):
+                    loc = utils.MathUtility.cv2blender_coordinates(point)
+                    obj = gvar.L_hand_object_list[i]
+                    obj.location = Vector(loc) - gvar.L_hand_root.location
+
+            utils.VideoPlaneManager.update_frame(img)
+        except Exception as exc:
+            device = getattr(gvar.hand_tracker, "device", "?")
+            message = (
+                f"Hand realtime loop failed using {device}: {exc} "
+                f"No CPU fallback was used."
+            )
+            utils.set_inference_error("hand", message)
+            print(message)
             gvar.hand_tracker.stop()
             return None
 
-        img = gvar.hand_tracker.detect_hand(img)
-
-
-        # --- Animate Right Hand ---
-        if gvar.R_hand_object_list and len(gvar.rt_hand_lmlist_R) > 0:
-            for i, point in enumerate(gvar.rt_hand_lmlist_R):
-                loc = utils.MathUtility.cv2blender_coordinates(point)
-                obj = gvar.R_hand_object_list[i]
-                obj.location = Vector(loc) - gvar.R_hand_root.location
-
-        # --- Animate Left Hand ---
-        if gvar.L_hand_object_list and len(gvar.rt_hand_lmlist_L) > 0:
-            for i, point in enumerate(gvar.rt_hand_lmlist_L):
-                loc = utils.MathUtility.cv2blender_coordinates(point)
-                obj = gvar.L_hand_object_list[i]
-                obj.location = Vector(loc) - gvar.L_hand_root.location
-        utils.VideoPlaneManager.update_frame(img)
         return gvar.delay
 
 

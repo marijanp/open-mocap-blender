@@ -14,6 +14,10 @@ Tasks API (the only MediaPipe API still present in 1.x):
    [x, y, landmark.z * width]. The add-on reads that third value as the hand's
    Z, so hand motion was flattened. Restore the 1.6.1 conversion, including its
    integer rounding.
+5. PoseDetector and HandDetector accept the MediaPipe delegate and forward it to
+   BaseOptions, so the add-on can select CPU or GPU without replacing CVZone.
+6. Both detectors expose close() so the add-on can release the MediaPipe task's
+   native resources when tracking stops or startup fails.
 --- a/cvzone/PoseModule.py
 +++ b/cvzone/PoseModule.py
 @@ -31,7 +31,7 @@
@@ -25,7 +29,40 @@ Tasks API (the only MediaPipe API still present in 1.x):
  
      def __init__(self,
                   staticMode=False,
-@@ -83,10 +83,15 @@
+@@ -43,7 +43,8 @@
+                  trackCon=0.5,
+                  inferWidth=480,       # resize width before inference; set None to disable
+                  skipFrames=1,         # run inference every N frames (1 = every frame)
+-                 useThread=True):      # run inference in background thread
++                 useThread=True,       # run inference in background thread
++                 delegate=None):       # mediapipe BaseOptions.Delegate, None = CPU default
+ 
+         self.staticMode = staticMode
+         self.modelComplexity = modelComplexity
+@@ -55,7 +56,10 @@
+ 
+         self._downloadModel()
+ 
+-        base_options = python.BaseOptions(model_asset_path=self.MODEL_NAME)
++        base_options = python.BaseOptions(
++            model_asset_path=self.MODEL_NAME,
++            delegate=delegate,
++        )
+         options = vision.PoseLandmarkerOptions(
+             base_options=base_options,
+             running_mode=vision.RunningMode.VIDEO,
+@@ -79,14 +83,26 @@
+         self.lmList = []
+         self.bboxInfo = {}
+ 
++    def close(self):
++        """Release the MediaPipe task and its native resources."""
++        detector = getattr(self, "detector", None)
++        if detector is not None:
++            detector.close()
++            self.detector = None
++
+     # ------------------------------------------------------------------
      # Model download
      # ------------------------------------------------------------------
      def _downloadModel(self):
@@ -47,7 +84,7 @@ Tasks API (the only MediaPipe API still present in 1.x):
      # Internal inference (can run on a worker thread)
 --- a/cvzone/HandTrackingModule.py
 +++ b/cvzone/HandTrackingModule.py
-@@ -21,7 +21,7 @@
+@@ -21,14 +21,15 @@
      """
  
      MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
@@ -56,7 +93,37 @@ Tasks API (the only MediaPipe API still present in 1.x):
  
      def __init__(self,
                   staticMode=False,
-@@ -57,10 +57,15 @@
+                  maxHands=2,
+                  modelComplexity=1,
+                  detectionCon=0.5,
+-                 minTrackCon=0.5):
++                 minTrackCon=0.5,
++                 delegate=None):  # mediapipe BaseOptions.Delegate, None = CPU default
+ 
+         self.staticMode = staticMode
+         self.maxHands = maxHands
+@@ -40,7 +41,8 @@
+         self._downloadModel()
+ 
+         base_options = python.BaseOptions(
+-            model_asset_path=self.MODEL_NAME
++            model_asset_path=self.MODEL_NAME,
++            delegate=delegate,
+         )
+ 
+         options = vision.HandLandmarkerOptions(
+@@ -53,14 +55,26 @@
+ 
+         self.timestamp = 0
+ 
++    def close(self):
++        """Release the MediaPipe task and its native resources."""
++        detector = getattr(self, "detector", None)
++        if detector is not None:
++            detector.close()
++            self.detector = None
++
+     # ---------------------------
      # Auto Download Model
      # ---------------------------
      def _downloadModel(self):
@@ -76,7 +143,7 @@ Tasks API (the only MediaPipe API still present in 1.x):
  
      # ---------------------------
      # Main Function
-@@ -91,9 +96,9 @@
+@@ -91,9 +105,9 @@
  
                  for lm in hand_landmarks:
  
@@ -88,7 +155,7 @@ Tasks API (the only MediaPipe API still present in 1.x):
                      xList.append(x)
                      yList.append(y)
  
-@@ -105,8 +110,11 @@
+@@ -105,8 +119,11 @@
                  bbox = (xmin, ymin, boxW, boxH)
                  cx, cy = xmin + boxW // 2, ymin + boxH // 2
  

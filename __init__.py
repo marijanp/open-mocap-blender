@@ -45,6 +45,19 @@ def register():
     bpy.types.Scene.bake_only_selected = bpy.props.BoolProperty(name="Only Selected Bones", default=False)
     bpy.types.Scene.multi_view_tracking = bpy.props.BoolProperty(name="Multi View Tracking", default=False)
     bpy.types.Scene.realtime_tracking = bpy.props.BoolProperty(name="Realtime Tracking", default=False)
+    bpy.types.Scene.openmocap_inference_device = bpy.props.EnumProperty(
+        name="Inference Device",
+        description=(
+            "MediaPipe inference device. CPU is the compatibility default. "
+            "GPU requires a working EGL/OpenGL ES driver; GPU failures are reported "
+            "and are not retried on the CPU. GPU landmark output can differ from CPU."
+        ),
+        items=[
+            ("CPU", "CPU", "Run pose and hand inference on the CPU"),
+            ("GPU", "GPU", "Run pose and hand inference on the GPU"),
+        ],
+        default="CPU",
+    )
 
 
 
@@ -59,6 +72,7 @@ def unregister():
     del bpy.types.Scene.bake_only_selected
     del bpy.types.Scene.multi_view_tracking
     del bpy.types.Scene.realtime_tracking
+    del bpy.types.Scene.openmocap_inference_device
 
 
 

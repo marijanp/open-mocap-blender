@@ -1,6 +1,27 @@
 import bpy
 from . import globalVariables as gvar
+from . import utils
 from .dependencies import missing_models, missing_packages
+
+
+def _draw_inference_device(layout, scene, kind):
+    """Show the next-run choice and the actually active device separately."""
+    active = utils.active_device(kind)
+    row = layout.row()
+    row.enabled = not utils.tracking_active()
+    row.prop(scene, "openmocap_inference_device")
+
+    if active is not None:
+        layout.label(text=f"Active {kind} device: {active}", icon='INFO')
+    else:
+        layout.label(
+            text=f"Next {kind} run: {scene.openmocap_inference_device}",
+            icon='INFO',
+        )
+
+    error = utils.inference_error(kind)
+    if error:
+        layout.label(text=error, icon='ERROR')
 
 
 
@@ -53,6 +74,8 @@ class PoseTrackingPanel(bpy.types.Panel):
     def draw(self, context):
         scene = context.scene
         layout = self.layout
+        _draw_inference_device(layout, scene, "pose")
+        layout.separator()
         layout.prop(scene, "multi_view_tracking")
         #layout.label(text="Realtime Pose-tracking")
         #layout.operator("object.start_tracking", text="Start RealTime Pose Tracking", icon='PLAY').track = "rt_pose"
@@ -125,6 +148,8 @@ class HandTrackingPanel(bpy.types.Panel):
     def draw(self, context):
         scene = context.scene
         layout = self.layout
+        _draw_inference_device(layout, scene, "hand")
+        layout.separator()
         layout.prop(scene, "realtime_tracking")
         if scene.realtime_tracking:
             layout.label(text="Realtime Hand-tracking")

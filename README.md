@@ -37,6 +37,28 @@ so a non-Nix setup needs the patched package too — see
 > Real-time tracking is displayed on a plane inside the Blender viewport instead,
 > which is unaffected.
 
+## Inference device
+
+Pose and hand tracking can use CPU or GPU inference. The **Inference Device**
+setting in either capture panel selects MediaPipe's delegate; **CPU is the
+default**, so existing captures keep their previous behaviour. The selector is
+locked while either tracker is running, and the panel reports the device that is
+actually active separately from the choice for the next run.
+
+GPU inference needs a physical GPU exposed through a working EGL/OpenGL ES
+driver. The upstream MediaPipe documentation still describes Python GPU support
+as limited to Ubuntu; pose GPU inference has been exercised here on NixOS with
+Mesa/radeonsi. Test both pose and hand capture on the target installation and
+check the renderer MediaPipe logs when the detector is created. A missing or
+failing GPU is reported as an error and is **not** retried on the CPU.
+
+GPU output is not byte-identical to CPU output: landmark depth can differ,
+especially around the feet, and MediaPipe may still execute some processing
+steps on the CPU. Compare a GPU capture against a CPU capture before accepting
+motion. Inference speed also does not necessarily shorten capture time, because
+offline capture is paced by the video's frame rate; measure the end-to-end run
+rather than assuming a speedup.
+
 ---
 
 🚀 Features
@@ -113,8 +135,9 @@ for later launches.
 `tests/smoke.py` runs the add-on in `blender --background` against synthetic
 landmark data and a synthetic stick-figure video. It checks dependency imports,
 animation, motion combining, pose-capture and hand-routing behaviour,
-model-directory handling, baking (all bones, a selected subset, zero selection, a
-non-active rig, invalid frame ranges) and unregistration.
+model-directory handling, CPU/GPU delegate selection and failure cleanup, baking
+(all bones, a selected subset, zero selection, a non-active rig, invalid frame
+ranges) and unregistration.
 
 Nothing in this fork wraps or runs it. To run it inside the development shell:
 
@@ -136,6 +159,10 @@ it, so a broken check would look like a pass. Two limits worth knowing:
   a manual pass with a recorded clip. Everything the smoke test asserts about
   capture is that frames reach the detector and are stored, not that the
   landmarks are correct.
+- **Real GPU inference is not part of the smoke test.** The delegate plumbing is
+  exercised through the packaged CVZone classes with a fake native task, so the
+  test can run on machines without a GPU. Actual CPU/GPU comparison needs a manual
+  run on a host with the relevant driver and hardware.
 
 ---
 
@@ -185,14 +212,18 @@ Behaviour of the capture code, unchanged by the Blender 5 port:
 
 ### CVZone 2.x compatibility
 
-The packaged CVZone 2.0.0 needs two corrections, applied by `nix/cvzone.patch`:
-its `HandDetector` hardcodes the hand type as `Unknown` even though the Tasks API
+The packaged CVZone 2.0.0 needs the corrections in `nix/cvzone.patch`. Its
+`HandDetector` hardcodes the hand type as `Unknown` even though the Tasks API
 reports handedness beside the landmarks, and it drops MediaPipe's per-landmark
-depth. Without the patch both hands land in one list and hand motion is flat in Z.
-Pose depth was already correct in 2.0.0.
+depth. Without that correction both hands land in one list and hand motion is
+flat in Z. Pose depth was already correct in 2.0.0. The same patch also resolves
+models through `CVZONE_MODEL_DIR`, forwards the CPU/GPU delegate to
+`BaseOptions`, and adds `close()` so the add-on can release the native task.
 
 The smoke test asserts both hands route to separate lists and that each hand's
 depth equals `landmark.z * width` after normalization, for each hand separately.
+It also checks that the packaged detectors forward CPU and GPU delegates and run
+`close()`.
 
 ---
 
